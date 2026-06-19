@@ -1,161 +1,144 @@
-#include <zephyr/kernel.h>             // Funções básicas do Zephyr (ex: k_msleep, k_thread, etc.)
-#include <zephyr/device.h>             // API para obter e utilizar dispositivos do sistema
-#include <zephyr/drivers/gpio.h>       // API para controle de pinos de entrada/saída (GPIO)
-#include <pwm_z42.h>                // Biblioteca personalizada com funções de controle do TPM (Timer/PWM Module)
+// ============================================================================
+// DEFINIÇÃO MANUAL DE REGISTRADORES
+// ============================================================================
 
-#include <zephyr/drivers/uart.h>
-#include <stdlib.h>
+// --- System Clock Gating Control (SIM) ---
+#define SIM_SCGC5   (*((volatile unsigned int*)0x40048038))
+#define SIM_SCGC6   (*((volatile unsigned int*)0x4004803C))
 
-const struct device *uart_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
+// --- Pin Control Register (PORT) ---
+#define PORTB_PCR19 (*((volatile unsigned int*)0x4004A04C))
+#define PORTD_PCR1  (*((volatile unsigned int*)0x4004C004))
+#define PORTE_PCR20 (*((volatile unsigned int*)0x4004D050)) // Adicionado para PTE20 (ADC)
 
+// --- General Purpose Input/Output (GPIO) ---
+#define GPIOB_PDDR (*((volatile unsigned int*)0x400FF054))
+#define GPIOD_PDDR (*((volatile unsigned int*)0x400FF0D4))
 
-// Define o LED usando Device Tree
-#define LED0_NODE DT_ALIAS(led0) //green
-#define LED1_NODE DT_ALIAS(led1) //blue 
-#define LED2_NODE DT_ALIAS(led2) // red
+#define GPIOB_PSOR (*((volatile unsigned int*)0x400FF044))
+#define GPIOD_PSOR (*((volatile unsigned int*)0x400FF0C4))
 
-// Verifica se o LED está definido no Device Tree
-#if DT_NODE_HAS_STATUS(LED0_NODE, okay)
-static const struct gpio_dt_spec ledVerde = GPIO_DT_SPEC_GET(LED0_NODE, gpios);
-#else
-#error "Unsupported board: led0 devicetree alias is not defined"
-#endif
+#define GPIOB_PCOR (*((volatile unsigned int*)0x400FF048))
+#define GPIOD_PCOR (*((volatile unsigned int*)0x400FF0C8)) // Adicionado (Clear Azul)
 
-#if DT_NODE_HAS_STATUS(LED1_NODE, okay)
-static const struct gpio_dt_spec ledAzul = GPIO_DT_SPEC_GET(LED1_NODE, gpios);
-#else
-#error "Unsupported board: led1 devicetree alias is not defined"
-#endif
+// --- Analog-to-Digital Converter (ADC0) ---
+#define ADC0_SC1A  (*((volatile unsigned int*)0x4003B000)) 
+#define ADC0_CFG1  (*((volatile unsigned int*)0x4003B008))
+#define ADC0_SC2   (*((volatile unsigned int*)0x4003B020)) // Adicionado (Status/Control 2)
+#define ADC0_RA    (*((volatile unsigned int*)0x4003B010)) // Adicionado (Data Result)
 
-#if DT_NODE_HAS_STATUS(LED2_NODE, okay)
-static const struct gpio_dt_spec ledVermelho = GPIO_DT_SPEC_GET(LED2_NODE, gpios);
-#else
-#error "Unsupported board: led2 devicetree alias is not defined"
-#endif
+// ============================================================================
+// DEFINIÇÃO MANUAL DE MÁSCARAS
+// ============================================================================
 
-void initLeds(){
-    int ret;
+#define BIT(x) (1 << (x))
 
-    // Verifica se o device está pronto
-    if (!gpio_is_ready_dt(&ledAzul)) {
-        printk("Error: LED device %s is not ready\n", ledAzul.port->name);
-        return;
-    }
-    if (!gpio_is_ready_dt(&ledVerde)) {
-        printk("Error: LED device %s is not ready\n", ledVerde.port->name);
-        return;
-    }
-    if (!gpio_is_ready_dt(&ledVermelho)) {
-        printk("Error: LED device %s is not ready\n", ledVermelho.port->name);
-        return;
-    }
+// Máscaras de Clock (SCGC5 e SCGC6)
+#define CLOCK_PORTB BIT(10)
+#define CLOCK_PORTD BIT(12)
+#define CLOCK_PORTE BIT(13)
+#define CLOCK_ADC0  BIT(27)
 
-    // Configura o pino como saída
-    ret = gpio_pin_configure_dt(&ledAzul, GPIO_OUTPUT_ACTIVE);
-    if (ret < 0) {
-        printk("Error %d: failed to configure LED pin\n", ret);
-        return;
-    }
-    ret = gpio_pin_configure_dt(&ledVerde, GPIO_OUTPUT_ACTIVE);
-    if (ret < 0) {
-        printk("Error %d: failed to configure LED pin\n", ret);
-        return;
-    }
-    ret = gpio_pin_configure_dt(&ledVermelho, GPIO_OUTPUT_ACTIVE);
-    if (ret < 0) {
-        printk("Error %d: failed to configure LED pin\n", ret);
-        return;
+// Máscaras de Mux (PCR)
+#define MUX_ANALOG  (0)       // Alternativa 0 = Analógico nativo
+#define MUX_GPIO    BIT(8)    // Alternativa 1 = GPIO (1 << 8)
+
+// Máscaras de Configuração do ADC
+#define ADC_CFG1_12BIT  BIT(2) // Resolução de 12 bits (Modo = 01)
+#define ADC_CFG1_DIV2   BIT(5) // Divisor de clock do ADC = 2 (ADIV = 01)
+#define ADC_SC1A_COCO   BIT(7) // Flag de Conversão Completa
+
+// ============================================================================
+// FUNÇÕES AUXILIARES
+// ============================================================================
+
+void delayMs(int n) {
+    volatile int i;
+    volatile int j;
+    for (i = 0; i < n; i++) {
+        for (j = 0; j < 7000; j++) {}
     }
 }
 
+void ADC0_Init(void) {
+    // 1. Habilitar os Clocks para ADC0 e PORTE
+    SIM_SCGC6 |= CLOCK_ADC0;
+    SIM_SCGC5 |= CLOCK_PORTE;
 
-// Define o valor do registrador MOD do TPM para configurar o período do PWM
-#define TPM_MODULE 1000         // Define a frequência do PWM fpwm = (TPM_CLK / (TPM_MODULE * PS))
-// Valores de duty cycle correspondentes a diferentes larguras de pulso
+    // 2. Configurar PTE20 como entrada analógica (Zerar MUX)
+    PORTE_PCR20 = MUX_ANALOG;
 
+    // 3. Configurar ADC0 (Clock div/2, Resolução 12 bits)
+    ADC0_CFG1 = ADC_CFG1_DIV2 | ADC_CFG1_12BIT;
 
-#define DUTY_RED 100
-#define DUTY_GREEN 50
-#define DUTY_BLUE 0
+    // 4. Configurar SC2 para trigger via Software
+    ADC0_SC2 = 0;
+}
 
-// TPM2 canal 0 - PTB18 - LED RED - led0
-// TPM2 canal 1 - PTB19 - LED GREEN - led1
-// TPM0 canal 1 - PTD1 - LED BLUE - led2
+unsigned int ADC0_Read(unsigned char channel) {
+    // Escreve o canal no SC1A e zera a flag de interrupção
+    ADC0_SC1A = channel;
 
-int main(void)
-{
-    uint16_t intensidade = 100;
-    uint16_t duty_red  = TPM_MODULE*DUTY_RED/100;
-    uint16_t duty_green  = TPM_MODULE*DUTY_GREEN/100;
-    uint16_t duty_blue  = TPM_MODULE*DUTY_BLUE/100;
-
-    // LED RED
-    // Inicializa o módulo TPM2 com:
-    // - base do TPMx
-    // - fonte de clock PLL/FLL (TPM_CLK)
-    // - valor do registrador MOD
-    // - tipo de clock (TPM_CLK)
-    // - prescaler de 1 a 128 (PS)
-    // - modo de operação EDGE_PWM
-    pwm_tpm_Init(TPM2, TPM_PLLFLL, TPM_MODULE, TPM_CLK, PS_128, EDGE_PWM);
-
-    // Inicializa o canal 0 do TPM2 para gerar sinal PWM na porta GPIOB_18
-    // - modo TPM_PWM_H (nível alto durante o pulso)
-    pwm_tpm_Ch_Init(TPM2, 0, TPM_PWM_H, GPIOB, ledVermelho.pin);
-
-    // Define o valor do duty cycle: nesse caso, duty_100 (LED quase desligado)
-    pwm_tpm_CnV(TPM2, 0, duty_red);
-
-    //LED GREEN
-    //TPM2 ja ta inicializado
-    pwm_tpm_Ch_Init(TPM2, 1, TPM_PWM_H, GPIOB, ledVerde.pin);
-    pwm_tpm_CnV(TPM2, 1, duty_green);
-
-    //LED GREEN
-    pwm_tpm_Init(TPM0, TPM_PLLFLL, TPM_MODULE, TPM_CLK, PS_128, EDGE_PWM);
-    pwm_tpm_Ch_Init(TPM0, 1, TPM_PWM_H, GPIOD, ledAzul.pin);
-    pwm_tpm_CnV(TPM0, 1, duty_blue);
-
-    //initLeds();
-
-    char c;
-    char buffer[10];
-    int i = 0;
-    uint16_t valor;
-
-    while (1)
-    {
-        
-        i = 0;
-        while (i < sizeof(buffer) - 1) {
-            // uart_poll_in retorna 0 quando lê um caractere com sucesso
-            if (uart_poll_in(uart_dev, &c) == 0) {
-                if (c == '\r' || c == '\n') break; // Fim da linha
-                buffer[i] = c;
-                i++;
-            }
-        }
-
-        buffer[i] = '\0'; // Finaliza a string
-
-        valor = atoi(buffer);
-
-        if (valor >= 0 && valor <= 100)
-        {
-            intensidade = valor;
-        }
-        
-
-        //atualiza duty cycle
-        duty_red = (TPM_MODULE*DUTY_RED/100)*intensidade/100;
-        duty_green = (TPM_MODULE*DUTY_GREEN/100)*intensidade/100;
-        duty_blue = (TPM_MODULE*DUTY_BLUE/100)*intensidade/100;
-
-        pwm_tpm_CnV(TPM2, 0, duty_red);
-        pwm_tpm_CnV(TPM2, 1, duty_green);
-        pwm_tpm_CnV(TPM0, 1, duty_blue);
+    // Aguarda a flag COCO (Conversion Complete) ficar igual a 1
+    while (!(ADC0_SC1A & ADC_SC1A_COCO)) {
+        // Pooling - aguardando o fim da conversão
     }
-    
+
+    // Retornar o valor lido do registrador de resultados
+    return ADC0_RA;
+}
+
+void GPIO_Init(void) {
+    // 1. Habilitar o clock dos PORT B e PORT D
+    SIM_SCGC5 |= CLOCK_PORTB | CLOCK_PORTD;
+
+    // 2. Configurar os pinos PTB19 e PTD1 como GPIO (Alt 1)
+    PORTB_PCR19 = MUX_GPIO;
+    PORTD_PCR1  = MUX_GPIO;
+
+    // 3. Configurar como SAÍDA (PDDR)
+    GPIOB_PDDR |= BIT(19);
+    GPIOD_PDDR |= BIT(1);
+
+    // 4. Inicializar APAGADOS (PSOR = 1, lógica invertida)
+    GPIOB_PSOR = BIT(19);
+    GPIOD_PSOR = BIT(1);
+}
+
+// ============================================================================
+// PROGRAMA PRINCIPAL
+// ============================================================================
+
+int main(void) {
+    GPIO_Init();
+    ADC0_Init();
+
+    unsigned int adc_value;
+
+    while (1) {
+        // O pino PTE20 está ligado ao canal 0 do ADC
+        adc_value = ADC0_Read(0);
+
+        // Lógica de LEDs: Resolução de 12 bits (0 a 4095)
+        
+        // 1) Próximo de 3.3V (~4095) -> Acende Azul
+        if (adc_value > 3800) {
+            GPIOD_PCOR = BIT(1);   // Acende Azul (Limpa bit)
+            GPIOB_PSOR = BIT(19);  // Apaga Verde (Seta bit)
+        }
+        // 2) Próximo de 0V (~0) -> Acende Verde
+        else if (adc_value < 300) {
+            GPIOB_PCOR = BIT(19);  // Acende Verde (Limpa bit)
+            GPIOD_PSOR = BIT(1);   // Apaga Azul (Seta bit)
+        }
+        // Valores intermediários -> Apaga ambos
+        else {
+            GPIOB_PSOR = BIT(19);  // Apaga Verde
+            GPIOD_PSOR = BIT(1);   // Apaga Azul
+        }
+
+        delayMs(100);
+    }
 
     return 0;
 }
